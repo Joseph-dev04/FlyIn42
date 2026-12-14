@@ -1,5 +1,6 @@
+import math
 import sys
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import pygame
 
 from domain import NetworkGraph, ZoneType
@@ -19,6 +20,20 @@ COLOR_MAP = {
     "dark_bg": (30, 30, 36),
     "line": (127, 140, 141),
 }
+
+
+class DroneVisualState:
+    def __init__(
+        self,
+        drone_id: int,
+        zone_name: Optional[str] = None,
+        transit_from: Optional[str] = None,
+        transit_to: Optional[str] = None,
+    ) -> None:
+        self.drone_id = drone_id
+        self.zone_name = zone_name
+        self.transit_from = transit_from
+        self.transit_to = transit_to
 
 
 class PygameViewer:
@@ -87,9 +102,12 @@ class PygameViewer:
             if self.auto_play and self.current_turn_idx < len(self.turn_logs):
                 self.current_turn_idx += 1
                 pygame.time.delay(500)
+            elif self.current_turn_idx >= len(self.turn_logs):
+                self.auto_play = False
 
             self._draw_connections()
             self._draw_zones()
+            self._draw_drones(self.screen, self.node_positions)
             self._draw_drones_and_info()
 
             pygame.display.flip()
@@ -104,12 +122,16 @@ class PygameViewer:
                 sys.exit()
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_RIGHT:
+                    self.auto_play = False
                     if self.current_turn_idx < len(self.turn_logs):
                         self.current_turn_idx += 1
                 elif event.key == pygame.K_LEFT:
+                    self.auto_play = False
                     if self.current_turn_idx > 0:
                         self.current_turn_idx -= 1
                 elif event.key == pygame.K_SPACE:
+                    if self.current_turn_idx >= len(self.turn_logs):
+                        self.current_turn_idx = 0
                     self.auto_play = not self.auto_play
 
     def _draw_connections(self) -> None:
@@ -128,7 +150,7 @@ class PygameViewer:
                 COLOR_MAP.get(zone.color, COLOR_MAP["blue"])
                 if zone.color
                 else COLOR_MAP["blue"]
-                )
+            )
             if zone == self.graph.start_hub:
                 color = COLOR_MAP["green"]
             elif zone == self.graph.end_hub:
@@ -156,6 +178,105 @@ class PygameViewer:
 
         if 0 < self.current_turn_idx <= len(self.turn_logs):
             current_log = self.turn_logs[self.current_turn_idx - 1]
-            log_str = f"Movimientos: {current_log.to_string()}"
+            caps_part = (
+                " [capacidades] " + " ".join(current_log.capacity_snapshot)
+                if current_log.capacity_snapshot
+                else ""
+            )
+            log_str = f"Movimientos: {current_log.to_string()}{caps_part}"
             lbl_log = self.font.render(log_str, True, COLOR_MAP["yellow"])
             self.screen.blit(lbl_log, (20, 70))
+
+    def _get_drones_state_at_turn(self, turn_idx: int) -> Dict[int, DroneVisualState]:
+        """Reconstruye dónde está cada dron o qué enlace cruza tras `turn_idx` turnos."""
+        assert self.graph.start_hub is not None
+        drone_ids = sorted(self.engine.drones.keys())
+        states: Dict[int, DroneVisualState] = {
+            d_id: DroneVisualState(drone_id=d_id, zone_name=self.graph.start_hub.name)
+            for d_id in drone_ids
+        }
+
+        for log in self.turn_logs[:turn_idx]:
+            for state in states.values():
+                state.transit_from = None
+                state.transit_to = None
+
+            for item in log.movements:
+                parts = item.split("-")
+                if len(parts) < 2 or not parts[0].startswith("D"):
+                    continue
+                try:
+                    d_id = int(parts[0][1:])
+                except ValueError:
+                    continue
+                if d_id not in states:
+                    continue
+
+                rest = item.split("-", 1)[1]
+                if rest in self.graph.zones:
+                    states[d_id].zone_name = rest
+                    states[d_id].transit_from = None
+                    states[d_id].transit_to = None
+                else:
+                    edge_parts = rest.split("-")
+                    if len(edge_parts) == 2:
+                        origin, dest = edge_parts[0], edge_parts[1]
+                        states[d_id].zone_name = None
+                        states[d_id].transit_from = origin
+                        states[d_id].transit_to = dest
+
+        return states
+
+    def _draw_drones(
+        self,
+        surface: pygame.Surface,
+        scaled_positions: Dict[str, Tuple[int, int]],
+    ) -> None:
+        """Dibuja los drones sobre las zonas y en tránsito entre nodos."""
+        states = self._get_drones_state_at_turn(self.current_turn_idx)
+
+        drones_by_zone: Dict[str, List[int]] = {}
+        for d_id, state in states.items():
+            if state.zone_name and state.zone_name in scaled_positions:
+                drones_by_zone.setdefault(state.zone_name, []).append(d_id)
+
+        font = pygame.font.SysFont("arial", 13, bold=True)
+        drone_radius = 9
+
+        for zone_name, d_ids in drones_by_zone.items():
+            cx, cy = scaled_positions[zone_name]
+            count = len(d_ids)
+            for idx, d_id in enumerate(d_ids):
+                if count == 1:
+                    dx, dy = cx, cy
+                else:
+                    angle = (2.0 * math.pi * idx) / count
+                    orbit_radius = min(22, 10 + count * 2)
+                    dx = int(cx + orbit_radius * math.cos(angle))
+                    dy = int(cy + orbit_radius * math.sin(angle))
+
+                pygame.draw.circle(surface, (255, 215, 0), (dx, dy), drone_radius)
+                pygame.draw.circle(surface, (20, 20, 20), (dx, dy), drone_radius, 2)
+
+                label = font.render(str(d_id), True, (15, 15, 15))
+                label_rect = label.get_rect(center=(dx, dy))
+                surface.blit(label, label_rect)
+
+        for d_id, state in states.items():
+            if (
+                state.transit_from
+                and state.transit_to
+                and state.transit_from in scaled_positions
+                and state.transit_to in scaled_positions
+            ):
+                x1, y1 = scaled_positions[state.transit_from]
+                x2, y2 = scaled_positions[state.transit_to]
+                mx = int((x1 + x2) / 2)
+                my = int((y1 + y2) / 2)
+
+                pygame.draw.circle(surface, (0, 200, 255), (mx, my), drone_radius)
+                pygame.draw.circle(surface, (255, 255, 255), (mx, my), drone_radius, 2)
+
+                label = font.render(str(d_id), True, (10, 10, 10))
+                label_rect = label.get_rect(center=(mx, my))
+                surface.blit(label, label_rect)
