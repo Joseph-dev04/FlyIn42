@@ -45,14 +45,16 @@ class SimulationEngine:
         return len(self.delivered_drones) == len(self.drones)
 
     def step_turn(self) -> TurnLog:
-
         current_turn = len(self.turn_logs) + 1
         log = TurnLog(current_turn)
+        moved_this_turn: Set[int] = set()
 
         active_drone_ids = [
             d_id for d_id, d in self.drones.items()
             if d_id not in self.delivered_drones
         ]
+
+        # 1. Resolver llegadas de tránsitos (zonas restricted)
         for drone_id in active_drone_ids:
             drone = self.drones[drone_id]
             if drone.in_transit_connection is not None:
@@ -68,10 +70,16 @@ class SimulationEngine:
                     drone.in_transit_connection = None
                     drone.target_zone = None
                     log.add_movement(drone.id, target_zone.name)
+                    moved_this_turn.add(drone.id)
 
                     if target_zone == self.end_hub:
                         self.delivered_drones.add(drone.id)
+
+        # 2. Evaluar movimientos para drones que aún no han actuado en este turno
         for drone_id in active_drone_ids:
+            if drone_id in moved_this_turn:
+                continue
+
             drone = self.drones[drone_id]
             if (
                 drone.in_transit_connection is not None
@@ -106,11 +114,12 @@ class SimulationEngine:
                 self.drone_path_indices[drone_id] += 1
                 conn_name = f"{current_zone.name}-{next_zone.name}"
                 log.add_movement(drone.id, conn_name)
+                moved_this_turn.add(drone.id)
 
             else:
                 can_enter = (
                     (next_zone == self.end_hub) or next_zone.has_capacity()
-                    )
+                )
                 if can_enter:
                     current_zone.current_drones.remove(drone)
                     drone.current_zone = next_zone
@@ -118,12 +127,21 @@ class SimulationEngine:
 
                     self.drone_path_indices[drone_id] += 1
                     log.add_movement(drone.id, next_zone.name)
+                    moved_this_turn.add(drone.id)
 
                     if next_zone == self.end_hub:
                         self.delivered_drones.add(drone.id)
+
         for zone in self.graph.zones.values():
-            if zone != self.start_hub and zone != self.end_hub and zone.has_explicit_max_drones:
-                log.capacity_snapshot.append(f"{zone.name} ({len(zone.current_drones)}/{zone.max_drones})")
+            if (
+                zone != self.start_hub
+                and zone != self.end_hub
+                and zone.has_explicit_max_drones
+            ):
+                log.capacity_snapshot.append(
+                    f"{zone.name} ({len(zone.current_drones)}/{zone.max_drones})"
+                )
+
         self.turn_logs.append(log)
         return log
 
